@@ -1,0 +1,525 @@
+namespace enchantmentdisabler
+
+// Where the rules are used: loot as it is rolled, offers while a trader is open, items as they
+// leave the enchanting table, and the anvil.
+
+pub const DISABLED: str = "disabledEnchantments"
+pub const LIMIT_LEVELS: str = "limitObtainableEnchantmentLevel"
+pub const LEVELS: str = "obtainableEnchantmentLevels"
+pub const LIMIT_BOOK_LEVEL: str = "limitBookTradeLevel"
+pub const BOOK_LEVEL: str = "bookTradeLevelLimit"
+pub const LIMIT_BOOK_USES: str = "modifyEnchantedBookTradeUses"
+pub const BOOK_USES: str = "maxEnchantedBookTradeUses"
+pub const LIMIT_ITEM_USES: str = "modifyEnchantedItemTradeUses"
+pub const ITEM_USES: str = "maxEnchantedItemTradeUses"
+pub const TABLE_ENABLED: str = "enchantingTableEnabled"
+
+priv const OFFERS_MAX: u64 = 65536u64
+
+/// What was in an enchanting table's item slot.
+struct Seat {
+    player: u32
+    plain: u64
+}
+
+/// The trader a player last clicked.
+@derive(Copy)
+struct Client {
+    player: u32
+    trader: ai.EntityId
+    /// The villager level its offers were read at.
+    level: u32
+    /// The trade screen was seen open.
+    open: bool
+    /// Ticks without a trade screen.
+    wait: u8
+}
+
+struct State {
+    off: Vec<Rule>
+    caps: Vec<Rule>
+    names: Vec<str>
+    loaded: bool
+    limits: TradeLimits
+    /// Some option changes trades.
+    trade_on: bool
+    /// Some level limit changes what an enchanting table gives.
+    table_on: bool
+    /// Enchantments the game keeps out of enchanting table offers for us.
+    denied: Vec<u64>
+    /// The list changed and the game has not been told yet.
+    deny_stale: bool
+    /// Enchanting tables do not open.
+    table_off: bool
+    seats: Vec<Seat>
+    clients: Vec<Client>
+    /// How often a trader's offers were read, for the tests.
+    reads: u32
+}
+
+priv fn fresh() -> State {
+    State {
+        off: Vec.new<Rule>(), caps: Vec.new<Rule>(), names: Vec.new<str>(), loaded: false,
+        limits: TradeLimits { book_level: 0u32, book_uses: 0u32, item_uses: 0u32 },
+        trade_on: false, table_on: false, table_off: false,
+        denied: Vec.new<u64>(), deny_stale: false,
+        seats: Vec.new<Seat>(), clients: Vec.new<Client>(), reads: 0u32
+    }
+}
+
+pub fn config_schema() -> content.CfgSchema {
+    let s: content.CfgSchema = content.CfgSchema.for_mod("enchantmentdisabler")
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.with_label(content.CfgField.text(DISABLED, ""), "Switched off enchantments")))
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.with_label(content.CfgField.flag(LIMIT_LEVELS, false), "Limit obtainable levels")))
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.with_label(content.CfgField.text(LEVELS, ""), "Highest levels")))
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.with_label(content.CfgField.flag(LIMIT_BOOK_LEVEL, false), "Limit traded book level")))
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.with_label(content.CfgField.int(BOOK_LEVEL, 1i64, 5i64, 5i64), "Traded book level")))
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.with_label(content.CfgField.flag(LIMIT_BOOK_USES, false), "Limit book trade uses")))
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.with_label(content.CfgField.int(BOOK_USES, 1i64, 12i64, 12i64), "Book trade uses")))
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.with_label(content.CfgField.flag(LIMIT_ITEM_USES, false), "Limit item trade uses")))
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.with_label(content.CfgField.int(ITEM_USES, 1i64, 3i64, 3i64), "Item trade uses")))
+    content.CfgSchema.add(mut s, content.CfgField.server(content.CfgField.with_label(content.CfgField.flag(TABLE_ENABLED, true), "Enchanting table works")))
+    s
+}
+
+priv fn any_from(rules: [Rule], source: u8) -> bool {
+    for i in 0u64..rules.len() {
+        if (rules[i].value & source.to_u32()) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn read(mut st: State) needs { marrow.Core, marrow.Save } {
+    let bad: Vec<str> = Vec.new<str>()
+    st.off = parse_disabled(marrow.Save.cfg_get(DISABLED, ""), mut bad)
+    st.caps = if marrow.cfg_bool(LIMIT_LEVELS, false) {
+        parse_levels(marrow.Save.cfg_get(LEVELS, ""), mut bad)
+    } else {
+        Vec.new<Rule>()
+    }
+    st.limits = limits()
+    st.trade_on = any_from(st.off.view_of(), TRADE) || !st.caps.is_empty() || st.limits.book_level > 0u32
+        || st.limits.book_uses > 0u32 || st.limits.item_uses > 0u32
+    st.table_on = !st.caps.is_empty()
+    st.deny_stale = true
+    st.table_off = !marrow.cfg_bool(TABLE_ENABLED, true)
+    if !st.trade_on {
+        st.clients.clear()
+    }
+    if !st.table_on {
+        st.seats.clear()
+    }
+    st.loaded = true
+    for i in 0u64..bad.len() {
+        marrow.Core.log(.Warn, "enchantmentdisabler: '${bad[i]}' in the config is not understood and is left out")
+    }
+}
+
+/// Switched off enchantments are never offered by an enchanting table, on items and books.
+priv fn deny_at_table(mut st: State) needs { marrow.WorldWrite } {
+    for i in 0u64..st.denied.len() {
+        let _: bool = marrow.WorldWrite.enchantment_deny(st.denied[i], marrow.ENCHANT_SOURCE_TABLE, false)
+    }
+    st.denied.clear()
+    for i in 0u64..st.off.len() {
+        if (st.off[i].value & TABLE.to_u32()) != 0u32 {
+            let hash: u64 = marrow.channel_hash(st.off[i].id)
+            if marrow.WorldWrite.enchantment_deny(hash, marrow.ENCHANT_SOURCE_TABLE, true) {
+                st.denied.push(hash)
+            }
+        }
+    }
+    st.deny_stale = false
+}
+
+/// The ids of all enchantments of this world, once.
+priv fn load_names(mut st: State) needs { marrow.Data } {
+    if !st.names.is_empty() {
+        return
+    }
+    let registry: u64 = marrow.channel_hash("minecraft:enchantment")
+    let none: [u8; 1] = [0u8]
+    let n: i64 = marrow.Data.registry_ids(registry, mut none[0u64..0u64])
+    if n <= 0i64 {
+        return
+    }
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n.to_u64())
+    for _ in 0u64..n.to_u64() {
+        raw.push(0u8)
+    }
+    if marrow.Data.registry_ids(registry, mut raw.view_of_mut()) != n {
+        return
+    }
+    let text: [u8] = raw.view_of()
+    let all: str = std.text.from_utf8_slice(text) catch { std.Malformed { .. } => "" }
+    let start: u64 = 0u64
+    for i in 0u64..text.len() {
+        if text[i] == '\n' {
+            st.names.push(all[start..i].clone())
+            start = i + 1u64
+        }
+    }
+}
+
+priv fn book_hash(stored: bool) -> u64 {
+    marrow.channel_hash(if stored { "minecraft:enchanted_book" } else { "minecraft:book" })
+}
+
+/// The enchantments of a stack with their ids.
+priv fn enchantments(mut st: State, item: u64, meta: u32) -> Vec<Ench> needs { marrow.WorldRead, marrow.Data } {
+    let out: Vec<Ench> = Vec.new<Ench>()
+    if meta == 0u32 {
+        return move out
+    }
+    let raw: [marrow.ItemEnchantment; 64] = [marrow.item_enchantment_empty(); 64]
+    let n: u64 = marrow.WorldRead.item_enchantments_for(item, meta, mut raw).to_u64()
+    if n == 0u64 {
+        return move out
+    }
+    load_names(mut st)
+    for i in 0u64..(if n < 64u64 { n } else { 64u64 }) {
+        for j in 0u64..st.names.len() {
+            if marrow.channel_hash(st.names[j]) == raw[i].hash {
+                out.push(Ench { id: st.names[j].clone(), level: raw[i].level })
+                break
+            }
+        }
+    }
+    // An unknown one would be lost in a rewrite.
+    if out.len() != n {
+        out.clear()
+    }
+    move out
+}
+
+/// The stack as it should be after the rules for a source, `.None` when it stays as it is.
+/// The second value says that no enchantment is left.
+priv fn cleaned(mut st: State, item: u64, meta: u32, source: u8) -> Option<((u64, u32), bool)> needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let list: Vec<Ench> = enchantments(mut st, item, meta)
+    if list.is_empty() {
+        return .None
+    }
+    let left: Vec<Ench> = Vec.new<Ench>()
+    if !apply(list.view_of(), st.off.view_of(), st.caps.view_of(), source, 0u32, mut left) {
+        return .None
+    }
+    let book: bool = item == book_hash(true)
+    if book && left.is_empty() {
+        return .Some(((book_hash(false), 0u32), true))
+    }
+    let key: str = if book { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
+    let map: str = enchant_map(left.view_of())
+    let new_meta: u32 = marrow.WorldWrite.component_intern_snbt(meta, marrow.SNBT_ITEM_COMPONENTS, "{\"$key\":$map}")
+    if new_meta == 0xFFFF_FFFFu32 {
+        return .None
+    }
+    .Some(((item, new_meta), left.is_empty()))
+}
+
+pub fn on_loot_modify() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<State>(|| fresh()) else { return }
+    let held: marrow.StateLease<State> = move lease
+    defer marrow.state_release<State>(move held)
+    if !held.value.loaded {
+        read(mut held.value)
+    }
+    if held.value.off.is_empty() && held.value.caps.is_empty() {
+        return
+    }
+    let stacks: [marrow.LootStack; 128] = [marrow.loot_stack_empty(); 128]
+    let total: u64 = marrow.WorldWrite.loot_stacks(mut stacks).to_u64()
+    let n: u64 = if total < 128u64 { total } else { 128u64 }
+    // Edits work by item, so all stacks of a changed item are taken out and put back.
+    let changed: Vec<u64> = Vec.new<u64>()
+    let after: Vec<marrow.LootStack> = Vec.new<marrow.LootStack>()
+    for i in 0u64..n {
+        let s: marrow.LootStack = stacks[i]
+        match cleaned(mut held.value, s.item_hash, s.meta_id, LOOT) {
+            .Some(((item, meta), _none_left)) => {
+                if !changed.contains(s.item_hash) {
+                    changed.push(s.item_hash)
+                }
+                after.push(marrow.LootStack { item_hash: item, count: s.count, meta_id: meta })
+            },
+            .None => { after.push(s) },
+        }
+    }
+    if changed.is_empty() {
+        return
+    }
+    for i in 0u64..changed.len() {
+        let _: bool = marrow.WorldWrite.loot_edit(marrow.LootEdit {
+            op: marrow.LOOT_EDIT_REMOVE, count: 0u32, meta_id: 0u32, flags: 0u32, a_hash: changed[i], b_hash: 0u64
+        })
+    }
+    for i in 0u64..n {
+        if changed.contains(stacks[i].item_hash) {
+            let _: bool = marrow.WorldWrite.loot_edit(marrow.LootEdit {
+                op: marrow.LOOT_EDIT_ADD, count: after[i].count, meta_id: after[i].meta_id, flags: 0u32,
+                a_hash: after[i].item_hash, b_hash: 0u64
+            })
+        }
+    }
+}
+
+priv fn limits() -> TradeLimits needs { marrow.Save } {
+    let level: u32 = if marrow.cfg_bool(LIMIT_BOOK_LEVEL, false) { marrow.cfg_f32(BOOK_LEVEL, 5.0f32).to_u32() } else { 0u32 }
+    let books: u32 = if marrow.cfg_bool(LIMIT_BOOK_USES, false) { marrow.cfg_f32(BOOK_USES, 12.0f32).to_u32() } else { 0u32 }
+    let items: u32 = if marrow.cfg_bool(LIMIT_ITEM_USES, false) { marrow.cfg_f32(ITEM_USES, 3.0f32).to_u32() } else { 0u32 }
+    TradeLimits { book_level: level, book_uses: books, item_uses: items }
+}
+
+/// Rewrites a trader's offers when the rules change them.
+priv fn clean_offers(mut st: State, trader: ai.EntityId) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    st.reads += 1u32
+    let data: Vec<u8> = Vec.with_capacity<u8>(OFFERS_MAX)
+    for _ in 0u64..OFFERS_MAX {
+        data.push(0u8)
+    }
+    let n: i64 = marrow.WorldRead.entity_save_nbt(trader, 0u32, mut data.view_of_mut())
+    if n <= 0i64 || n.to_u64() > OFFERS_MAX {
+        return
+    }
+    let text: str = std.text.from_utf8_slice(data.view_of()[0u64..n.to_u64()]) catch { std.Malformed { .. } => "" }
+    let offers: str = get(text, "Offers")
+    if offers.is_empty() {
+        return
+    }
+    if rewrite_offers(offers, st.off.view_of(), st.caps.view_of(), st.limits) is .Some(new)
+        && !marrow.WorldWrite.villager_set_offers(trader, new) {
+        marrow.Core.log(.Warn, "enchantmentdisabler: the game refused the changed offers")
+    }
+}
+
+/// `0` for a wandering trader, which has no levels.
+priv fn trader_level(trader: ai.EntityId) -> u32 needs { marrow.WorldRead } {
+    match marrow.WorldRead.villager_info(trader) {
+        .Some(info) => info.level,
+        .None => 0u32,
+    }
+}
+
+/// Reads offers again only when they can have changed: the screen has just opened, or the
+/// villager's level is new. A click that opens no screen is forgotten after a second.
+priv fn watch_trades(mut st: State) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let merchant: u64 = marrow.channel_hash("minecraft:merchant")
+    let i: u64 = 0u64
+    while i < st.clients.len() {
+        let c: Client = st.clients[i]
+        let trading: bool = match marrow.WorldRead.player_menu_info(c.player, -1i32) {
+            .Some(info) => info.menu_type_hash == merchant,
+            .None => false,
+        }
+        if trading {
+            let level: u32 = trader_level(c.trader)
+            if !c.open || level != c.level {
+                clean_offers(mut st, c.trader)
+                st.clients[i] = Client { player: c.player, trader: c.trader, level: level, open: true, wait: 0u8 }
+            }
+        } else if c.open || c.wait >= 20u8 {
+            st.clients[i] = st.clients[st.clients.len() - 1u64]
+            let _: Client = st.clients.pop() ?? c
+            continue
+        } else {
+            st.clients[i] = Client { player: c.player, trader: c.trader, level: c.level, open: false, wait: c.wait + 1u8 }
+        }
+        i += 1u64
+    }
+}
+
+pub fn on_entity_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let .Some(ev) = marrow.WorldRead.entity_interact_event() else { return }
+    if ev.target_type_hash != marrow.channel_hash("minecraft:villager")
+        && ev.target_type_hash != marrow.channel_hash("minecraft:wandering_trader") {
+        return
+    }
+    let .Some(lease) = marrow.state_claim<State>(|| fresh()) else { return }
+    let held: marrow.StateLease<State> = move lease
+    defer marrow.state_release<State>(move held)
+    if !held.value.loaded {
+        read(mut held.value)
+    }
+    if !held.value.trade_on {
+        return
+    }
+    // Before the screen opens. A trader without offers yet is read again once it is open.
+    clean_offers(mut held.value, ev.target_id)
+    let client: Client = Client {
+        player: ev.player_id, trader: ev.target_id, level: trader_level(ev.target_id), open: false, wait: 0u8
+    }
+    for i in 0u64..held.value.clients.len() {
+        if held.value.clients[i].player == ev.player_id {
+            held.value.clients[i] = client
+            return
+        }
+    }
+    held.value.clients.push(client)
+}
+
+priv fn seat_of(st: State, player: u32) -> Option<u64> {
+    for i in 0u64..st.seats.len() {
+        if st.seats[i].player == player {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Puts the cleaned stack in the player's inventory instead of the enchanted one in the table.
+priv fn replace_in_table(player: u32, container: i32, stack: marrow.StackHandle) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let slots: [marrow.ServerMenuSlot; 64] = [marrow.server_menu_slot_empty(); 64]
+    let total: u64 = marrow.WorldRead.player_menu_slots(player, container, mut slots).to_u64()
+    for i in 0u64..(if total < 64u64 { total } else { 64u64 }) {
+        if slots[i].count != 0u32 || (slots[i].flags & marrow.MENU_SLOT_FLAG_PLAYER_INV) == 0u32
+            || slots[i].container_slot.to_u64() >= 36u64 {
+            continue
+        }
+        let src: [u16; 1] = [0u16]
+        let dst: [u16; 1] = [i.to_u16()]
+        if marrow.WorldWrite.player_menu_move(player, container, src, dst, marrow.MENU_MOVE_ALLOW_EMPTY, 0u32) <= 0i32 {
+            return false
+        }
+        return marrow.WorldWrite.set_player_slot(player, slots[i].container_slot, stack)
+    }
+    false
+}
+
+/// An item that was plain in the table a moment ago and is enchanted now was enchanted here.
+priv fn watch_table(mut st: State, player: u32, container: i32) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
+    let stack: marrow.StackHandle = marrow.WorldRead.player_menu_slot_get(player, container, 0u32)
+    let item: u64 = stack.key.bits
+    let meta: u32 = stack.aux_val.to_u32()
+    let empty: bool = marrow.stack_handle_is_empty(stack)
+    let plain: bool = !empty && enchantments(mut st, item, meta).is_empty()
+    let at: Option<u64> = seat_of(st, player)
+    let before: u64 = match at {
+        .Some(i) => st.seats[i].plain,
+        .None => 0u64,
+    }
+    let seat: Seat = Seat { player: player, plain: if plain { item } else { 0u64 } }
+    match at {
+        .Some(i) => st.seats[i] = move seat,
+        .None => st.seats.push(move seat),
+    }
+    // A book becomes an enchanted book.
+    let same: bool = before == item || before == book_hash(false) && item == book_hash(true)
+    if empty || plain || !same {
+        return
+    }
+    if cleaned(mut st, item, meta, TABLE) is .Some(((new_item, new_meta), _none_left)) {
+        let fixed: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(new_item), amount: stack.amount, aux_val: new_meta.to_u64()
+        }
+        let _: bool = replace_in_table(player, container, fixed)
+    }
+}
+
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<State>(|| fresh()) else { return }
+    let held: marrow.StateLease<State> = move lease
+    defer marrow.state_release<State>(move held)
+    if !held.value.loaded {
+        read(mut held.value)
+    }
+    if held.value.deny_stale {
+        deny_at_table(mut held.value)
+    }
+    if !held.value.clients.is_empty() {
+        watch_trades(mut held.value)
+    }
+    if !held.value.table_on {
+        return
+    }
+    let players: [u32; 256] = [0u32; 256]
+    let n: u64 = marrow.WorldRead.player_list(mut players).to_u64()
+    for i in 0u64..n {
+        let player: u32 = players[i]
+        let .Some(info) = marrow.WorldRead.player_menu_info(player, -1i32) else { continue }
+        if info.menu_type_hash == marrow.channel_hash("minecraft:enchantment") {
+            watch_table(mut held.value, player, info.container_id)
+            continue
+        }
+        if seat_of(held.value, player) is .Some(at) {
+            held.value.seats[at] = Seat { player: player, plain: 0u64 }
+        }
+    }
+}
+
+/// Two books or items whose combination would pass the highest obtainable level are refused.
+pub fn on_anvil_eval(ev: marrow.AnvilEvalEvent) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<State>(|| fresh()) else { return }
+    let held: marrow.StateLease<State> = move lease
+    defer marrow.state_release<State>(move held)
+    if !held.value.loaded {
+        read(mut held.value)
+    }
+    if held.value.caps.is_empty() || marrow.stack_handle_is_empty(ev.right) {
+        return
+    }
+    let meta: u32 = ev.left.aux_val.to_u32()
+    let left: Vec<Ench> = enchantments(mut held.value, ev.left.key.bits, meta)
+    let right: Vec<Ench> = enchantments(mut held.value, ev.right.key.bits, ev.right.aux_val.to_u32())
+    for i in 0u64..left.len() {
+        for j in 0u64..right.len() {
+            if left[i].id != right[j].id {
+                continue
+            }
+            for c in 0u64..held.value.caps.len() {
+                let cap: u32 = held.value.caps[c].value
+                if held.value.caps[c].id != left[i].id || left[i].level < cap || right[j].level < cap {
+                    continue
+                }
+                let highest: u32 = match marrow.WorldRead.enchantment_check(ev.left.key.bits, meta, marrow.channel_hash(left[i].id)) {
+                    .Some(check) => check.max_level.to_u32(),
+                    .None => 255u32,
+                }
+                if left[i].level < highest && right[j].level < highest {
+                    let _: bool = marrow.WorldWrite.anvil_set_result(marrow.stack_handle_empty(), 0i32, 0i32)
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// A switched off enchanting table does not open.
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let .Some(lease) = marrow.state_claim<State>(|| fresh()) else { return }
+    let held: marrow.StateLease<State> = move lease
+    defer marrow.state_release<State>(move held)
+    if !held.value.loaded {
+        read(mut held.value)
+    }
+    if !held.value.table_off {
+        return
+    }
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    // Sneaking with an item places it against the table.
+    let sneaking: bool = (ev.flags & marrow.BEV_FLAG_SNEAKING) != 0u32 && ev.item_hash != 0u64
+    if ev.block_hash != marrow.channel_hash("minecraft:enchanting_table") || sneaking {
+        return
+    }
+    marrow.Core.cancel_event()
+    if ev.hand == 0u8 {
+        let _: bool = marrow.WorldWrite.send_player_message(ev.player_id, marrow.MSG_KIND_SYSTEM, "The enchanting table is switched off")
+    }
+}
+
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    marrow.state_drop<State>()
+    let _: content.CfgStore = marrow.cfg_load(config_schema())
+}
+
+/// The options are read again by the next hook that needs them. Open trades stay watched.
+pub fn on_config_reload() needs { marrow.Core } {
+    let .Some(lease) = marrow.state_claim<State>(|| fresh()) else { return }
+    let held: marrow.StateLease<State> = move lease
+    defer marrow.state_release<State>(move held)
+    held.value.loaded = false
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    marrow.state_drop<State>()
+}

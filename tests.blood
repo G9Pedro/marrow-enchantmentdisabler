@@ -1,0 +1,276 @@
+namespace enchantmentdisabler
+
+priv const ME: u32 = 1u32
+
+priv fn hash(id: str) -> u64 {
+    marrow.channel_hash(id)
+}
+
+priv fn world() -> std.sync.Shared<std.sync.Mutex<marrow.SimState>> {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let _a = marrow.sim_add_player(s, ME, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    let names: [str; 3] = ["minecraft:mending", "minecraft:sharpness", "minecraft:unbreaking"]
+    marrow.sim_set_registry_ids(s, hash("minecraft:enchantment"), names)
+    s
+}
+
+/// Registers what the item with this component handle is enchanted with.
+priv fn enchanted(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, item: str, meta: u32, first: str, level: u32) {
+    let list: [marrow.ItemEnchantment; 1] = [marrow.ItemEnchantment { hash: hash(first), level: level }]
+    let text: [str; 1] = [""]
+    marrow.sim_set_item_details_for(s, hash(item), meta,
+        marrow.sim_item_details_new(1u32, 0u32, 100u32, 0u64, 0u32, "", "", list, text[0u64..0u64], "", "", text[0u64..0u64]))
+}
+
+priv fn rules(text: str) -> Vec<Rule> {
+    let bad: Vec<str> = Vec.new<str>()
+    parse_disabled(text, mut bad)
+}
+
+priv fn offers() -> str {
+    "{Recipes:[{buy:{id:\"minecraft:emerald\",count:10},sell:{id:\"minecraft:enchanted_book\",count:1,components:{\"minecraft:stored_enchantments\":{\"minecraft:mending\":1}}},maxUses:12},{buy:{id:\"minecraft:emerald\",count:5},sell:{id:\"minecraft:iron_sword\",count:1,components:{\"minecraft:enchantments\":{\"minecraft:sharpness\":4,\"minecraft:mending\":1}}},maxUses:3},{buy:{id:\"minecraft:wheat\",count:20},sell:{id:\"minecraft:emerald\",count:1},maxUses:16}]}"
+}
+
+test "the options are read and wrong words are named" {
+    let bad: Vec<str> = Vec.new<str>()
+    let off: Vec<Rule> = parse_disabled("mending, sharpness@loot@trade, bad@nowhere, No!", mut bad)
+    assert off.len() == 2u64
+    assert off[0u64].id == "minecraft:mending" && off[0u64].value == 7u32
+    assert off[1u64].value == 6u32
+    assert bad.len() == 2u64
+    let caps: Vec<Rule> = parse_levels("sharpness=3, mending=0", mut bad)
+    assert caps.len() == 1u64 && caps[0u64].value == 3u32
+    assert bad.len() == 3u64
+}
+
+test "offers lose switched off enchantments, and an offer with nothing left goes" {
+    let none: Vec<Rule> = Vec.new<Rule>()
+    let bad: Vec<str> = Vec.new<str>()
+    let caps: Vec<Rule> = parse_levels("sharpness=2", mut bad)
+    let off: Vec<Rule> = rules("mending")
+    let limits: TradeLimits = TradeLimits { book_level: 0u32, book_uses: 0u32, item_uses: 1u32 }
+    let .Some(new) = rewrite_offers(offers(), off.view_of(), caps.view_of(), limits) else {
+        assert false
+        return
+    }
+    let left: Vec<str> = parts(get(new, "Recipes"))
+    assert left.len() == 2u64
+    assert !new.contains("mending") && !new.contains("enchanted_book")
+    assert new.contains("\"minecraft:sharpness\":2")
+    assert get(left[0u64], "maxUses") == "1"
+    assert get(left[1u64], "maxUses") == "16"
+    let free: TradeLimits = TradeLimits { book_level: 0u32, book_uses: 0u32, item_uses: 0u32 }
+    assert rewrite_offers(offers(), none.view_of(), none.view_of(), free) is .None
+}
+
+test "a source that is not named keeps the enchantment" {
+    let list: Vec<Ench> = Vec.new<Ench>()
+    list.push(Ench { id: "minecraft:sharpness", level: 4u32 })
+    let off: Vec<Rule> = rules("sharpness@loot")
+    let caps: Vec<Rule> = Vec.new<Rule>()
+    let left: Vec<Ench> = Vec.new<Ench>()
+    assert !apply(list.view_of(), off.view_of(), caps.view_of(), TABLE, 0u32, mut left)
+    let gone: Vec<Ench> = Vec.new<Ench>()
+    assert apply(list.view_of(), off.view_of(), caps.view_of(), LOOT, 0u32, mut gone)
+    assert gone.is_empty()
+}
+
+test "loot loses a switched off enchantment and a book becomes a plain book" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set(DISABLED, "mending")
+        enchanted(s, "minecraft:enchanted_book", 21u32, "minecraft:mending", 1u32)
+        enchanted(s, "minecraft:iron_sword", 22u32, "minecraft:sharpness", 2u32)
+        let stacks: [marrow.LootStack; 2] = [
+            marrow.LootStack { item_hash: hash("minecraft:enchanted_book"), count: 1u32, meta_id: 21u32 },
+            marrow.LootStack { item_hash: hash("minecraft:iron_sword"), count: 1u32, meta_id: 22u32 }
+        ]
+        marrow.sim_begin_loot_modify(s, marrow.loot_context_info_empty(), stacks)
+        on_loot_modify()
+        let after: Vec<marrow.LootStack> = marrow.sim_finish_loot_modify(s)
+        assert after.len() == 2u64
+        for i in 0u64..after.len() {
+            assert after[i].item_hash != hash("minecraft:enchanted_book")
+            if after[i].item_hash == hash("minecraft:iron_sword") {
+                assert after[i].meta_id == 22u32
+            } else {
+                assert after[i].item_hash == hash("minecraft:book") && after[i].meta_id == 0u32
+            }
+        }
+        on_shutdown()
+    }
+}
+
+test "a trader's offers are rewritten when clicked" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set(DISABLED, "mending")
+        let villager: ai.EntityId = marrow.sim_add_entity(s, "minecraft:villager", 0i32,
+            marrow.Vec3d { x: 1.5f64, y: 64.0f64, z: 0.5f64 }, 0.3f32, 1.95f32, 20.0f32)
+        marrow.sim_set_entity_nbt(s, villager, "{Offers:${offers()},Health:20.0f}")
+        marrow.sim_set_entity_interact_event(s, .Some(marrow.EntityInteractEvent {
+            kind: 0u8, hand: 0u8, flags: 0u32, dim: 0i32, player_id: ME, target_id: villager,
+            target_type_hash: hash("minecraft:villager"), item_hash: 0u64, item_meta_id: 0u32, item_count: 0i32,
+            hit_pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        }))
+        on_entity_interact()
+        let .Some(text) = marrow.sim_villager_offers(s, villager) else {
+            assert false
+            return
+        }
+        assert !text.contains("mending") && text.contains("sharpness")
+        on_shutdown()
+    }
+}
+
+/// One sword with sharpness through the loot hook, the component handle it ends up with.
+priv fn roll(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, meta: u32) -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let stacks: [marrow.LootStack; 1] = [marrow.LootStack { item_hash: hash("minecraft:iron_sword"), count: 1u32, meta_id: meta }]
+    marrow.sim_begin_loot_modify(s, marrow.loot_context_info_empty(), stacks)
+    on_loot_modify()
+    let after: Vec<marrow.LootStack> = marrow.sim_finish_loot_modify(s)
+    after[0u64].meta_id
+}
+
+test "a changed list counts after a config reload, without a restart" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        // A handle the game knows, as every real item has.
+        let meta: u32 = marrow.WorldWrite.component_intern_snbt(0u32, marrow.SNBT_ITEM_COMPONENTS,
+            "{\"minecraft:enchantments\":{\"minecraft:sharpness\":2}}")
+        enchanted(s, "minecraft:iron_sword", meta, "minecraft:sharpness", 2u32)
+        assert roll(s, meta) == meta
+        marrow.Save.cfg_set(DISABLED, "sharpness")
+        assert roll(s, meta) == meta
+        on_config_reload()
+        assert roll(s, meta) != meta
+        on_shutdown()
+    }
+}
+/// Clicks a villager with the test offers.
+priv fn click(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> ai.EntityId needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let villager: ai.EntityId = marrow.sim_add_entity(s, "minecraft:villager", 0i32,
+        marrow.Vec3d { x: 1.5f64, y: 64.0f64, z: 0.5f64 }, 0.3f32, 1.95f32, 20.0f32)
+    marrow.sim_set_entity_nbt(s, villager, "{Offers:${offers()},Health:20.0f}")
+    marrow.sim_set_entity_interact_event(s, .Some(marrow.EntityInteractEvent {
+        kind: 0u8, hand: 0u8, flags: 0u32, dim: 0i32, player_id: ME, target_id: villager,
+        target_type_hash: hash("minecraft:villager"), item_hash: 0u64, item_meta_id: 0u32, item_count: 0i32,
+        hit_pos: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    }))
+    on_entity_interact()
+    villager
+}
+
+priv fn screen(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, kind: str) {
+    let id: u64 = hash(kind)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        marrow.sim_set_server_menu(mut st, marrow.SimServerMenu {
+            player_id: ME
+            player_can_mutate: true
+            info: marrow.ServerMenuInfo {
+                container_id: 4i32, state_id: 1i32, slot_count: 0u32,
+                flags: marrow.SERVER_MENU_FLAG_STILL_VALID, menu_type_hash: id
+            }
+            texts: ["", "", ""]
+            slots: Vec.new<marrow.ServerMenuSlot>()
+            may_place_deny: Vec.new<(u16, u16)>()
+        })
+    })
+}
+
+priv fn level(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, villager: ai.EntityId, n: u32) {
+    marrow.sim_set_villager_info(s, villager, .Some(marrow.VillagerInfo {
+        profession_hash: 1u64, type_hash: 1u64, level: n, has_work_sound: true, profession_name: "", profession_key: ""
+    }))
+}
+
+/// Offers read so far and clients watched.
+priv fn counts() -> (u32, u64) needs { marrow.Core } {
+    let .Some(lease) = marrow.state_claim<State>(|| fresh()) else { return (99u32, 99u64) }
+    let held: marrow.StateLease<State> = move lease
+    defer marrow.state_release<State>(move held)
+    (held.value.reads, held.value.clients.len())
+}
+
+priv fn ticks(n: u64) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    for _ in 0u64..n {
+        on_server_tick()
+    }
+}
+
+test "forty ticks of an open trade read the offers on the click and on opening, then only on a new level" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set(DISABLED, "mending")
+        let villager: ai.EntityId = click(s)
+        level(s, villager, 1u32)
+        screen(s, "minecraft:merchant")
+        // The click was at level 0, before the level was set, so level 1 counts from the opening on.
+        ticks(40u64)
+        let (opened, _a) = counts()
+        assert opened == 2u32
+        level(s, villager, 2u32)
+        ticks(40u64)
+        let (raised, _b) = counts()
+        assert raised == 3u32
+        screen(s, "minecraft:generic_9x3")
+        ticks(1u64)
+        let (after, watched) = counts()
+        assert after == 3u32 && watched == 0u64
+        on_shutdown()
+    }
+}
+
+test "with every option at its default no offers are read and tables open" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        let _villager: ai.EntityId = click(s)
+        screen(s, "minecraft:merchant")
+        ticks(40u64)
+        let (reads, watched) = counts()
+        assert reads == 0u32 && watched == 0u64
+        use_table(s)
+        assert !marrow.sim_event_cancelled(s)
+        on_shutdown()
+    }
+}
+
+priv fn use_table(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.player_id = ME
+    ev.block_hash = hash("minecraft:enchanting_table")
+    marrow.sim_set_event_context(s, ev)
+    on_block_interact()
+}
+
+test "a switched off table does not open" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set(TABLE_ENABLED, "false")
+        use_table(s)
+        assert marrow.sim_event_cancelled(s)
+        on_shutdown()
+    }
+}
+
+test "a switched off enchantment is never offered by the enchanting table, and comes back when allowed" {
+    let s = world()
+    defer marrow.sim_close(move s)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set(DISABLED, "mending, sharpness@loot")
+        on_server_tick()
+        assert marrow.sim_enchantment_denied(s, hash("minecraft:mending"), marrow.ENCHANT_SOURCE_TABLE)
+        assert !marrow.sim_enchantment_denied(s, hash("minecraft:sharpness"), marrow.ENCHANT_SOURCE_TABLE)
+        marrow.Save.cfg_set(DISABLED, "")
+        on_config_reload()
+        on_server_tick()
+        assert !marrow.sim_enchantment_denied(s, hash("minecraft:mending"), marrow.ENCHANT_SOURCE_TABLE)
+        on_shutdown()
+    }
+}

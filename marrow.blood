@@ -1,0 +1,21 @@
+// Unofficial Marrow port of Enchantment Disabler (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "enchantmentdisabler"
+    name: "Enchantment Disabler (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Switch enchantments off in loot, trades and the enchanting table, and cap levels. Unofficial Marrow port."
+    side: .Server
+    sdk: "^0.3.18"
+    mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["G9Pedro", "pajicadvance (upstream)"]
+    repo: "https://github.com/G9Pedro/marrow-enchantmentdisabler"
+    homepage: "https://github.com/G9Pedro/marrow-enchantmentdisabler"
+    issues: "https://github.com/G9Pedro/marrow-enchantmentdisabler/issues"
+    caps: [.WorldRead, .WorldWrite, .Save, .Assets]
+    hooks: [.WorldLoad, .ConfigReload, .ServerTick, .LootModify, .EntityInteract, .AnvilEval, .BlockInteract, .Shutdown]
+    icon: "assets/enchantmentdisabler/icon.png"
+    has_config_screen: true
+    deps: []
+}

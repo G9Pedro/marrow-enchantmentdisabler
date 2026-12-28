@@ -1,0 +1,327 @@
+namespace enchantmentdisabler
+
+// What the options say about an enchantment, and the text form of enchantments and trade offers.
+// Written new in Blood after the behaviour of Enchantment Disabler by pajicadvance (MIT).
+
+/// Where an enchantment can come from.
+pub const TABLE: u8 = 1u8
+/// Loot.
+pub const LOOT: u8 = 2u8
+/// Villager and wandering trader offers.
+pub const TRADE: u8 = 4u8
+priv const ALL: u8 = 7u8
+
+/// One line of a list option.
+pub struct Rule {
+    /// Full enchantment id.
+    pub id: str
+    /// Sources it is switched off for, or the highest level.
+    pub value: u32
+}
+
+/// One enchantment on an item.
+pub struct Ench {
+    /// Full enchantment id.
+    pub id: str
+    /// Level.
+    pub level: u32
+}
+
+priv fn pieces(text: str, a: u8, b: u8) -> Vec<str> {
+    let raw: [u8] = text
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = 0u64
+    for i in 0u64..=raw.len() {
+        if i == raw.len() || raw[i] == a || raw[i] == b {
+            if i > start {
+                out.push(text[start..i].clone())
+            }
+            start = i + 1u64
+        }
+    }
+    move out
+}
+
+priv fn full_id(name: str) -> Option<str> {
+    let raw: [u8] = name
+    if raw.len() == 0u64 || raw.len() > 256u64 {
+        return .None
+    }
+    let colons: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let c: u8 = raw[i]
+        if c == ':' {
+            colons += 1u64
+        } else if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.' || c == '/') {
+            return .None
+        }
+    }
+    if colons > 1u64 {
+        .None
+    } else if colons == 1u64 {
+        .Some(name.clone())
+    } else {
+        .Some("minecraft:$name")
+    }
+}
+
+/// `disabledEnchantments`: `id` switches it off everywhere, `id@loot@trade` only there.
+pub fn parse_disabled(text: str, mut bad: Vec<str>) -> Vec<Rule> {
+    let out: Vec<Rule> = Vec.new<Rule>()
+    let words: Vec<str> = pieces(text, ',', ' ')
+    for i in 0u64..words.len() {
+        let parts: Vec<str> = pieces(words[i], '@', '@')
+        let id: Option<str> = if parts.is_empty() { .None } else { full_id(parts[0u64]) }
+        let sources: u8 = 0u8
+        let good: bool = true
+        for j in 1u64..parts.len() {
+            if parts[j] == "table" {
+                sources |= TABLE
+            } else if parts[j] == "loot" {
+                sources |= LOOT
+            } else if parts[j] == "trade" {
+                sources |= TRADE
+            } else {
+                good = false
+            }
+        }
+        match id {
+            .Some(full) => {
+                if good {
+                    out.push(Rule { id: full.clone(), value: (if parts.len() == 1u64 { ALL } else { sources }).to_u32() })
+                } else {
+                    bad.push(words[i].clone())
+                }
+            },
+            .None => { bad.push(words[i].clone()) },
+        }
+    }
+    move out
+}
+
+/// `obtainableEnchantmentLevels`: `id=level`.
+pub fn parse_levels(text: str, mut bad: Vec<str>) -> Vec<Rule> {
+    let out: Vec<Rule> = Vec.new<Rule>()
+    let words: Vec<str> = pieces(text, ',', ' ')
+    for i in 0u64..words.len() {
+        let parts: Vec<str> = pieces(words[i], '=', '=')
+        let level: u64 = if parts.len() == 2u64 {
+            std.num.parse_u64(parts[1u64]) catch { std.Malformed { .. } => 0u64, std.Overflow => 0u64 }
+        } else {
+            0u64
+        }
+        let id: Option<str> = if level == 0u64 || level > 255u64 { .None } else { full_id(parts[0u64]) }
+        match id {
+            .Some(full) => { out.push(Rule { id: full.clone(), value: level.to_u32() }) },
+            .None => { bad.push(words[i].clone()) },
+        }
+    }
+    move out
+}
+
+/// What is left of `list` for a source: the switched off ones gone and levels capped. `level_cap`
+/// is a further cap for this call, `0` for none. Whether anything changed.
+pub fn apply(list: [Ench], off: [Rule], caps: [Rule], source: u8, level_cap: u32, mut left: Vec<Ench>) -> bool {
+    let changed: bool = false
+    for i in 0u64..list.len() {
+        let gone: bool = false
+        for j in 0u64..off.len() {
+            if off[j].id == list[i].id && (off[j].value & source.to_u32()) != 0u32 {
+                gone = true
+            }
+        }
+        if gone {
+            changed = true
+            continue
+        }
+        let level: u32 = list[i].level
+        for j in 0u64..caps.len() {
+            if caps[j].id == list[i].id && level > caps[j].value {
+                level = caps[j].value
+            }
+        }
+        if level_cap > 0u32 && level > level_cap {
+            level = level_cap
+        }
+        changed = changed || level != list[i].level
+        left.push(Ench { id: list[i].id.clone(), level: level })
+    }
+    changed
+}
+
+/// The SNBT map of the enchantments.
+pub fn enchant_map(list: [Ench]) -> str {
+    let out: str = "{"
+    for i in 0u64..list.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"${list[i].id}\":${list[i].level}")
+    }
+    out.push("}")
+    move out
+}
+
+// ---- SNBT ----
+
+/// Cuts the inside of a `{...}` or `[...]` at the commas of its own depth.
+pub fn parts(value: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let raw: [u8] = value
+    if raw.len() < 2u64 {
+        return move out
+    }
+    let end: u64 = raw.len() - 1u64
+    let depth: u32 = 0u32
+    let quote: u8 = 0u8
+    let start: u64 = 1u64
+    let i: u64 = 1u64
+    while i < end {
+        let c: u8 = raw[i]
+        if quote != 0u8 {
+            if c == '\\' {
+                i += 1u64
+            } else if c == quote {
+                quote = 0u8
+            }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '{' || c == '[' {
+            depth += 1u32
+        } else if (c == '}' || c == ']') && depth > 0u32 {
+            depth -= 1u32
+        } else if c == ',' && depth == 0u32 {
+            out.push(value[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if end > start {
+        out.push(value[start..end].clone())
+    }
+    move out
+}
+
+/// The key, without quotes, and the value of one compound entry.
+pub fn pair(entry: str) -> (str, str) {
+    let raw: [u8] = entry
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if quote != 0u8 {
+            if c == '\\' {
+                i += 1u64
+            } else if c == quote {
+                quote = 0u8
+            }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == ':' {
+            let key: str = entry[0u64..i].clone()
+            let n: u64 = key.len()
+            if n >= 2u64 && (key.starts_with("\"") || key.starts_with("'")) {
+                key = key[1u64..n - 1u64].clone()
+            }
+            return (move key, entry[i + 1u64..raw.len()].clone())
+        }
+        i += 1u64
+    }
+    ("", "")
+}
+
+/// The value of `key` in a compound, empty when it has none.
+pub fn get(compound: str, key: str) -> str {
+    let all: Vec<str> = parts(compound)
+    for i in 0u64..all.len() {
+        let (k, v) = pair(all[i])
+        if k == key {
+            return v.clone()
+        }
+    }
+    ""
+}
+
+/// The compound with the value of `key` replaced.
+pub fn set(compound: str, key: str, value: str) -> str {
+    let all: Vec<str> = parts(compound)
+    let out: str = "{"
+    for i in 0u64..all.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let (k, _v) = pair(all[i])
+        if k == key {
+            out.push("\"$key\":$value")
+        } else {
+            out.push(all[i])
+        }
+    }
+    out.push("}")
+    move out
+}
+
+/// The enchantments in an SNBT map.
+pub fn read_map(map: str) -> Vec<Ench> {
+    let out: Vec<Ench> = Vec.new<Ench>()
+    let all: Vec<str> = parts(map)
+    for i in 0u64..all.len() {
+        let (k, v) = pair(all[i])
+        let level: u64 = std.num.parse_u64(v) catch { std.Malformed { .. } => 1u64, std.Overflow => 1u64 }
+        out.push(Ench { id: k.clone(), level: level.to_u32() })
+    }
+    move out
+}
+
+/// How the options change trades.
+@derive(Copy)
+pub struct TradeLimits {
+    /// Highest level on an offered book, `0` for no limit.
+    pub book_level: u32
+    /// Most uses of an enchanted book offer, `0` for no limit.
+    pub book_uses: u32
+    /// Most uses of an enchanted item offer, `0` for no limit.
+    pub item_uses: u32
+}
+
+/// The offers `{Recipes:[...]}` with the options applied, `.None` when nothing changes.
+pub fn rewrite_offers(offers: str, off: [Rule], caps: [Rule], limits: TradeLimits) -> Option<str> {
+    let recipes: Vec<str> = parts(get(offers, "Recipes"))
+    let kept: Vec<str> = Vec.new<str>()
+    let changed: bool = false
+    for i in 0u64..recipes.len() {
+        let recipe: str = recipes[i].clone()
+        let sell: str = get(recipe, "sell")
+        let book: bool = get(sell, "id") == "\"minecraft:enchanted_book\""
+        let components: str = get(sell, "components")
+        let key: str = if book { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
+        let map: str = get(components, key)
+        let list: Vec<Ench> = read_map(map)
+        if list.is_empty() {
+            kept.push(move recipe)
+            continue
+        }
+        let left: Vec<Ench> = Vec.new<Ench>()
+        if apply(list.view_of(), off, caps, TRADE, if book { limits.book_level } else { 0u32 }, mut left) {
+            changed = true
+            if left.is_empty() {
+                // Nothing to sell any more.
+                continue
+            }
+            let new_components: str = set(components, key, enchant_map(left.view_of()))
+            recipe = set(recipe, "sell", set(sell, "components", new_components))
+        }
+        let most: u32 = if book { limits.book_uses } else { limits.item_uses }
+        let uses: u64 = std.num.parse_u64(get(recipe, "maxUses")) catch { std.Malformed { .. } => 0u64, std.Overflow => 0u64 }
+        if most > 0u32 && uses > most.to_u64() {
+            changed = true
+            recipe = set(recipe, "maxUses", "$most")
+        }
+        kept.push(move recipe)
+    }
+    if !changed {
+        return .None
+    }
+    let joined: str = std.text.join(kept, ",")
+    .Some("{Recipes:[$joined]}")
+}
